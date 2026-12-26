@@ -5,6 +5,7 @@
 
 import Foundation
 
+@MainActor
 final class StatisticsService {
     static let shared = StatisticsService()
     private let baseURL = APIConfig.baseURL
@@ -77,7 +78,7 @@ final class StatisticsService {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         
-        URLSession.shared.dataTask(with: urlRequest) { [weak self] data, response, error in
+        ClientIdentity.dataTask(with: urlRequest) { [weak self] data, response, error in
             if let error = error {
                 completion(.failure(error))
                 return
