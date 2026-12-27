@@ -13,6 +13,11 @@ enum APIConfig {
         return NSDictionary(contentsOfFile: configPath)
     }
     
+    static var diagnosticsBaseURL: URL? {
+        guard let raw = config?["APIBaseURL"] as? String else { return nil }
+        return URL(string: raw)
+    }
+
     static var baseURL: URL {
         guard let config = config,
               let urlString = config["APIBaseURL"] as? String,
