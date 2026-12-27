@@ -10,6 +10,8 @@ import NetworkExtension
 @Observable
 @MainActor
 final class VPNConnectionViewModel {
+    private var generation = 0
+    private let diagnostics = CatalogDiagnostics()
     private let openVpnService = OpenVpnService.shared
     
     var connectionStatus: NEVPNStatus = .invalid
@@ -89,15 +91,57 @@ final class VPNConnectionViewModel {
             connectionError = "ExternalId is not available (missing in token)"
             return
         }
+        generation += 1
+        let cycle = generation
+        diagnostics.begin(automatic: true)
         let installationHash = InstallationIdManager.shared.installationHash()
         let issuedTo = "datagate ios user \(externalId) device \(installationHash)"
         print("[VPN] connectWithServerConfig: externalId=\(externalId), issuedTo=\(issuedTo)")
         
+        var retry: BestServerResult?
+        var permission: CatalogRetryPolicy?
+        repeat {
+            await runAttempt(appState: appState, token: token, externalId: externalId, issuedTo: issuedTo,
+                             cycle: cycle, retry: retry, permission: permission)
+            guard cycle == generation, !Task.isCancelled, let policy = await diagnostics.retryPolicy(),
+                  await openVpnService.getConnectionStatus() == .connecting, cycle == generation else { return }
+            let rows: [BestServerResult]? = await withCheckedContinuation { continuation in
+                openVpnService.getAllServersWithStatus(authToken: token, appState: appState) { result in
+                    let candidates = try? result.get().openVpnServerWithStatuses.compactMap { BestServerResult.from($0) }
+                    continuation.resume(returning: candidates)
+                }
+            }
+            guard cycle == generation else { return }
+            guard let rows else {
+                diagnostics.finish("ServerSelectionFailed", "ServerListUnavailable")
+                return
+            }
+            guard await diagnostics.retryPolicy() == policy, cycle == generation,
+                  await openVpnService.getConnectionStatus() == .connecting, cycle == generation else { return }
+            let ranked = rows.sorted { $0.countConnectedClients < $1.countConnectedClients }
+            guard let target = diagnostics.retryTarget(policy, eligible: ranked.map(\.serverId)),
+                  let candidate = ranked.first(where: { $0.serverId == target }) else { return }
+            let stopped = await VPNManager.shared.stopPendingAttempt { self.generation == cycle }
+            guard cycle == generation else { return }
+            guard stopped, await diagnostics.eligibleToRestart(policy), cycle == generation else {
+                if cycle == generation { diagnostics.finish("ConnectionFailed", "VpnHandshakeTimeout") }
+                return
+            }
+            retry = candidate
+            permission = policy
+            connectionError = nil
+        } while cycle == generation && !Task.isCancelled
+    }
+
+    private func runAttempt(appState: AppState, token: String, externalId: String, issuedTo: String,
+                            cycle: Int, retry: BestServerResult?, permission: CatalogRetryPolicy?) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            OpenVpnService.shared.getBest(authToken: token, appState: appState) { [weak self] result in
+            let selected: (Result<BestServerResult, Error>) -> Void = { [weak self] result in
                 Task { @MainActor in
+                    guard self?.generation == cycle else { continuation.resume(); return }
                     switch result {
                     case .success(let best):
+                        self?.diagnostics.selected(best.serverId, xray: best.serverType == .xray)
                         print("[VPN] getBest OK: serverId=\(best.serverId), name=\(best.name ?? "?")")
                         let commonName = InstallationIdManager.shared.fullInstallationId(serverId: best.serverId, googleUserId: externalId)
                         print("[VPN] ensureAndDownloadDeviceFile: vpnServerId=\(best.serverId), commonName=\(commonName)")
@@ -111,6 +155,16 @@ final class VPNConnectionViewModel {
                             appState: appState
                         ) { [weak self] fileResult in
                             Task { @MainActor in
+                                guard self?.generation == cycle else { continuation.resume(); return }
+                                if let permission {
+                                    guard await self?.diagnostics.eligibleToRestart(permission) == true,
+                                          await OpenVpnService.shared.getConnectionStatus() == .disconnected,
+                                          self?.generation == cycle else {
+                                        if self?.generation == cycle { self?.diagnostics.finish("RecoveryBudgetExhausted", "RecoveryBudgetExhausted") }
+                                        continuation.resume()
+                                        return
+                                    }
+                                }
                                 switch fileResult {
                                 case .success(let downloaded):
                                     print("[VPN] ensureAndDownloadDeviceFile OK: fileName=\(downloaded.fileName), content size=\(downloaded.content.count) bytes")
@@ -120,18 +174,22 @@ final class VPNConnectionViewModel {
                                         await self?.loadAllLogs()
                                         print("[VPN] connectWithDownloadedConfig completed without throw")
                                         // Keep showing "Connecting..." until tunnel reaches a terminal state or timeout
-                                        let timeoutSeconds = 15
+                                        let policy = await self?.diagnostics.retryPolicy()
+                                        let timeoutSeconds = ((policy?.vpnHandshakeTimeoutMs ?? 15000) + 999) / 1000
                                         for i in 0..<timeoutSeconds {
                                             try? await Task.sleep(nanoseconds: 1_000_000_000)
+                                            guard self?.generation == cycle else { continuation.resume(); return }
                                             await self?.updateConnectionStatus()
                                             if i % 2 == 1 { await self?.refreshLogs() }
                                             let status = await OpenVpnService.shared.getConnectionStatus()
                                             if status == .connected {
+                                                self?.diagnostics.observe(status)
                                                 print("[VPN] Tunnel connected")
                                                 break
                                             }
                                             if status == .disconnected || status == .invalid {
                                                 print("[VPN] Tunnel did not connect: status=\(status.rawValue)")
+                                                self?.diagnostics.finish("ConnectionFailed", "Unknown")
                                                 if status == .disconnected {
                                                     self?.connectionError = "Connection failed or was disconnected"
                                                 }
@@ -140,16 +198,22 @@ final class VPNConnectionViewModel {
                                         }
                                         // If we exited the loop without connecting, show timeout or extension error
                                         if await OpenVpnService.shared.getConnectionStatus() != .connected {
+                                            let live = await self?.diagnostics.retryPolicy()
+                                            if policy == nil || live != policy {
+                                                self?.diagnostics.finish("ConnectionFailed", "VpnHandshakeTimeout")
+                                            }
                                             let extError = await self?.getExtensionError()
                                             self?.connectionError = extError ?? "Connection timed out. Try again or check extension logs."
                                             if extError != nil { await self?.loadAllLogs() }
                                         }
                                     } catch {
+                                        self?.diagnostics.finish("ConnectionFailed", "Unknown")
                                         print("[VPN] connectWithDownloadedConfig error: \(error)")
                                         self?.connectionError = error.localizedDescription
                                         await self?.loadAllLogs()
                                     }
                                 case .failure(let error):
+                                    self?.diagnostics.finish("ConfigurationFailed", "ConfigurationDownloadFailed")
                                     print("[VPN] ensureAndDownloadDeviceFile failed: \(error)")
                                     self?.connectionError = error.localizedDescription
                                 }
@@ -157,12 +221,15 @@ final class VPNConnectionViewModel {
                             }
                         }
                     case .failure(let error):
+                        self?.diagnostics.finish("ServerSelectionFailed", "ServerListUnavailable")
                         print("[VPN] getBest failed: \(error)")
                         self?.connectionError = error.localizedDescription
                         continuation.resume()
                     }
                 }
             }
+            if let retry { selected(.success(retry)) }
+            else { OpenVpnService.shared.getBest(authToken: token, appState: appState, completion: selected) }
         }
     }
     
@@ -174,6 +241,8 @@ final class VPNConnectionViewModel {
     /// Disconnect from VPN
     func disconnect() async {
         do {
+            generation += 1
+            diagnostics.cancel()
             try await openVpnService.disconnect()
             await updateConnectionStatus()
         } catch {
@@ -184,6 +253,7 @@ final class VPNConnectionViewModel {
     /// Update connection status
     func updateConnectionStatus() async {
         connectionStatus = await openVpnService.getConnectionStatus()
+        diagnostics.observe(connectionStatus)
     }
     
     /// Update statistics

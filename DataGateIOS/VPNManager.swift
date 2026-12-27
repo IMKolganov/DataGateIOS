@@ -224,6 +224,18 @@ final class VPNManager {
         }
     }
     
+    /// Only interrupt an attempt that is still connecting after reloading the manager.
+    func stopPendingAttempt(ifCurrent: () -> Bool) async -> Bool {
+        guard let manager = await loadVPNManager(), ifCurrent(), manager.connection.status == .connecting else { return false }
+        manager.connection.stopVPNTunnel()
+        for _ in 0..<40 {
+            guard ifCurrent(), !Task.isCancelled else { return false }
+            if manager.connection.status == .disconnected { return true }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        return false
+    }
+
     /// Disconnect from VPN
     func disconnect() async throws {
         guard let manager = await loadVPNManager() else {
